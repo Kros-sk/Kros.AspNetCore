@@ -19,6 +19,7 @@ namespace Kros.AspNetCore.Authorization
     {
         private readonly RequestDelegate _next;
         private readonly ClientCredentialsAuthorizationOptions _authorizationOptions;
+        private readonly ConfigurationManager<OpenIdConnectConfiguration> _configurationManager;
 
         /// <summary>
         /// Ctor.
@@ -26,11 +27,23 @@ namespace Kros.AspNetCore.Authorization
         /// <param name="next">Next middleware.</param>
         /// <param name="options">Client credentials authorization options.</param>
         public ClientCredentialsAuthorizationMiddleware(RequestDelegate next, ClientCredentialsAuthorizationOptions options)
+            : this(next, options, new HttpDocumentRetriever())
+        {
+        }
+
+        internal ClientCredentialsAuthorizationMiddleware(
+            RequestDelegate next,
+            ClientCredentialsAuthorizationOptions options,
+            IDocumentRetriever documentRetriever)
         {
             _next = Check.NotNull(next, nameof(next));
             _authorizationOptions = Check.NotNull(options, nameof(options));
             Check.NotNullOrWhiteSpace(options.AuthorityUrl, nameof(options.AuthorityUrl));
             Check.NotNullOrWhiteSpace(options.Scope, nameof(options.Scope));
+            _configurationManager = new(
+                options.AuthorityUrl + "/.well-known/openid-configuration",
+                new OpenIdConnectConfigurationRetriever(),
+                Check.NotNull(documentRetriever, nameof(documentRetriever)));
         }
 
         /// <summary>
@@ -59,22 +72,14 @@ namespace Kros.AspNetCore.Authorization
         {
             Check.NotNullOrWhiteSpace(accessToken, nameof(accessToken));
 
-            ConfigurationManager<OpenIdConnectConfiguration> configurationManager = new(
-                _authorizationOptions.AuthorityUrl + "/.well-known/openid-configuration",
-                new OpenIdConnectConfigurationRetriever(),
-                new HttpDocumentRetriever());
-
-            JwtSecurityToken validatedToken = await ValidateToken(accessToken, configurationManager);
+            JwtSecurityToken validatedToken = await ValidateToken(accessToken);
 
             return validatedToken != null;
         }
 
-        private async Task<JwtSecurityToken> ValidateToken(
-            string token,
-            IConfigurationManager<OpenIdConnectConfiguration> configurationManager,
-            CancellationToken ct = default)
+        private async Task<JwtSecurityToken> ValidateToken(string token, CancellationToken ct = default)
         {
-            OpenIdConnectConfiguration discoveryDocument = await configurationManager.GetConfigurationAsync(ct);
+            OpenIdConnectConfiguration discoveryDocument = await _configurationManager.GetConfigurationAsync(ct);
             TokenValidationParameters validationParameters = new()
             {
                 RequireExpirationTime = true,
@@ -94,6 +99,12 @@ namespace Kros.AspNetCore.Authorization
                     .ValidateToken(token, validationParameters, out SecurityToken rawValidatedToken);
 
                 return (JwtSecurityToken)rawValidatedToken;
+            }
+            catch (SecurityTokenSignatureKeyNotFoundException)
+            {
+                _configurationManager.RequestRefresh();
+
+                return null;
             }
             catch (SecurityTokenValidationException)
             {
