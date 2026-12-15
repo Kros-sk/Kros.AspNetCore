@@ -20,6 +20,7 @@ namespace Kros.AspNetCore.Authorization
         private readonly RequestDelegate _next;
         private readonly ClientCredentialsAuthorizationOptions _authorizationOptions;
         private readonly ConfigurationManager<OpenIdConnectConfiguration> _configurationManager;
+        private readonly IDocumentRetriever _documentRetriever;
 
         /// <summary>
         /// Ctor.
@@ -40,10 +41,14 @@ namespace Kros.AspNetCore.Authorization
             _authorizationOptions = Check.NotNull(options, nameof(options));
             Check.NotNullOrWhiteSpace(options.AuthorityUrl, nameof(options.AuthorityUrl));
             Check.NotNullOrWhiteSpace(options.Scope, nameof(options.Scope));
+            _documentRetriever = Check.NotNull(documentRetriever, nameof(documentRetriever));
             _configurationManager = new(
                 options.AuthorityUrl + "/.well-known/openid-configuration",
                 new OpenIdConnectConfigurationRetriever(),
-                Check.NotNull(documentRetriever, nameof(documentRetriever)));
+                _documentRetriever)
+            {
+                RefreshInterval = ConfigurationManager<OpenIdConnectConfiguration>.MinimumRefreshInterval
+            };
         }
 
         /// <summary>
@@ -72,14 +77,30 @@ namespace Kros.AspNetCore.Authorization
         {
             Check.NotNullOrWhiteSpace(accessToken, nameof(accessToken));
 
-            JwtSecurityToken validatedToken = await ValidateToken(accessToken);
+            OpenIdConnectConfiguration configuration = await _configurationManager.GetConfigurationAsync(default);
+            try
+            {
+                return ValidateToken(accessToken, configuration) != null;
+            }
+            catch (SecurityTokenSignatureKeyNotFoundException)
+            {
+                _configurationManager.RequestRefresh();
+                configuration = await OpenIdConnectConfigurationRetriever.GetAsync(
+                    _configurationManager.MetadataAddress, _documentRetriever, default);
+            }
 
-            return validatedToken != null;
+            try
+            {
+                return ValidateToken(accessToken, configuration) != null;
+            }
+            catch (SecurityTokenSignatureKeyNotFoundException)
+            {
+                return false;
+            }
         }
 
-        private async Task<JwtSecurityToken> ValidateToken(string token, CancellationToken ct = default)
+        private JwtSecurityToken ValidateToken(string token, OpenIdConnectConfiguration discoveryDocument)
         {
-            OpenIdConnectConfiguration discoveryDocument = await _configurationManager.GetConfigurationAsync(ct);
             TokenValidationParameters validationParameters = new()
             {
                 RequireExpirationTime = true,
@@ -100,13 +121,7 @@ namespace Kros.AspNetCore.Authorization
 
                 return (JwtSecurityToken)rawValidatedToken;
             }
-            catch (SecurityTokenSignatureKeyNotFoundException)
-            {
-                _configurationManager.RequestRefresh();
-
-                return null;
-            }
-            catch (SecurityTokenValidationException)
+            catch (SecurityTokenValidationException ex) when (ex is not SecurityTokenSignatureKeyNotFoundException)
             {
                 return null;
             }

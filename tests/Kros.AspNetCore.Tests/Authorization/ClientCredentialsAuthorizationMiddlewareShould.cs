@@ -73,37 +73,38 @@ namespace Kros.AspNetCore.Tests.Authorization
         }
 
         [Fact]
-        public async Task AcceptTokenSignedWithNewKeyAfterRejectingItOnce()
+        public async Task AcceptTokenSignedWithKeyAddedAfterKeysWereDownloaded()
         {
             RsaSecurityKey oldKey = CreateKey("key1");
             RsaSecurityKey newKey = CreateKey("key2");
             IdentityServerDocuments documents = new(oldKey);
-            ClientCredentialsAuthorizationMiddleware middleware = CreateMiddleware(documents);
+            bool nextCalled = false;
+            ClientCredentialsAuthorizationMiddleware middleware = CreateMiddleware(
+                documents,
+                context =>
+                {
+                    nextCalled = context.Items.ContainsKey(newKey.KeyId);
+                    return Task.CompletedTask;
+                });
             await middleware.Invoke(CreateHttpContext("Bearer " + CreateToken(oldKey)));
             documents.SigningKey = newKey;
-            Func<Task> funcInvoke = async ()
-                => await middleware.Invoke(CreateHttpContext("Bearer " + CreateToken(newKey)));
+            HttpContext contextWithNewKey = CreateHttpContext("Bearer " + CreateToken(newKey));
+            contextWithNewKey.Items[newKey.KeyId] = true;
 
-            await Assert.ThrowsAsync<UnauthorizedAccessException>(funcInvoke);
-            await documents.SigningKeysDownloaded(2, TestContext.Current.CancellationToken);
-            await InvokeUntilAccepted(funcInvoke, TestContext.Current.CancellationToken);
+            await middleware.Invoke(contextWithNewKey);
+
+            Assert.True(nextCalled);
         }
 
-        private static async Task InvokeUntilAccepted(Func<Task> funcInvoke, CancellationToken cancellationToken)
+        [Fact]
+        public async Task ThrowUnauthorizedAccessExceptionWhenSigningKeyIsUnknownToIdentityServer()
         {
-            while (true)
-            {
-                try
-                {
-                    await funcInvoke();
+            ClientCredentialsAuthorizationMiddleware middleware = CreateMiddleware(
+                new IdentityServerDocuments(CreateKey("key1")));
+            Func<Task> funcInvoke = async ()
+                => await middleware.Invoke(CreateHttpContext("Bearer " + CreateToken(CreateKey("key2"))));
 
-                    return;
-                }
-                catch (UnauthorizedAccessException)
-                {
-                    await Task.Delay(20, cancellationToken);
-                }
-            }
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(funcInvoke);
         }
 
         private static ClientCredentialsAuthorizationMiddleware CreateMiddleware()
@@ -149,14 +150,6 @@ namespace Kros.AspNetCore.Tests.Authorization
             public int DiscoveryDownloads { get; private set; }
 
             public int SigningKeysDownloads { get; private set; }
-
-            public async Task SigningKeysDownloaded(int times, CancellationToken cancellationToken)
-            {
-                while (SigningKeysDownloads < times)
-                {
-                    await Task.Delay(20, cancellationToken);
-                }
-            }
 
             public Task<string> GetDocumentAsync(string address, CancellationToken cancel)
             {
