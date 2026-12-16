@@ -41,24 +41,6 @@ namespace Kros.AspNetCore.Tests.Authorization
         }
 
         [Fact]
-        public async Task CallNextMiddlewareForValidToken()
-        {
-            RsaSecurityKey key = CreateKey("key1");
-            bool nextCalled = false;
-            ClientCredentialsAuthorizationMiddleware middleware = CreateMiddleware(
-                new IdentityServerDocuments(key),
-                _ =>
-                {
-                    nextCalled = true;
-                    return Task.CompletedTask;
-                });
-
-            await middleware.Invoke(CreateHttpContext("Bearer " + CreateToken(key)));
-
-            Assert.True(nextCalled);
-        }
-
-        [Fact]
         public async Task DownloadDiscoveryDocumentOnceForMoreRequests()
         {
             RsaSecurityKey key = CreateKey("key1");
@@ -78,22 +60,20 @@ namespace Kros.AspNetCore.Tests.Authorization
             RsaSecurityKey oldKey = CreateKey("key1");
             RsaSecurityKey newKey = CreateKey("key2");
             IdentityServerDocuments documents = new(oldKey);
-            bool nextCalled = false;
+            int acceptedRequests = 0;
             ClientCredentialsAuthorizationMiddleware middleware = CreateMiddleware(
                 documents,
-                context =>
+                _ =>
                 {
-                    nextCalled = context.Items.ContainsKey(newKey.KeyId);
+                    acceptedRequests++;
                     return Task.CompletedTask;
                 });
             await middleware.Invoke(CreateHttpContext("Bearer " + CreateToken(oldKey)));
             documents.SigningKey = newKey;
-            HttpContext contextWithNewKey = CreateHttpContext("Bearer " + CreateToken(newKey));
-            contextWithNewKey.Items[newKey.KeyId] = true;
 
-            await middleware.Invoke(contextWithNewKey);
+            await middleware.Invoke(CreateHttpContext("Bearer " + CreateToken(newKey)));
 
-            Assert.True(nextCalled);
+            Assert.Equal(2, acceptedRequests);
         }
 
         [Fact]
