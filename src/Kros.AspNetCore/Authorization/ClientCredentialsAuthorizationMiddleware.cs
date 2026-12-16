@@ -64,7 +64,7 @@ namespace Kros.AspNetCore.Authorization
         {
             if (JwtAuthorizationHelper.TryGetTokenValue(httpContext.Request.Headers, out string value, true))
             {
-                if (await IsAccessTokenValid(value))
+                if (await IsAccessTokenValid(value, httpContext.RequestAborted))
                 {
                     return;
                 }
@@ -72,18 +72,18 @@ namespace Kros.AspNetCore.Authorization
             throw new UnauthorizedAccessException(Properties.Resources.AuthorizationServiceForbiddenRequest);
         }
 
-        private async Task<bool> IsAccessTokenValid(string accessToken)
+        private async Task<bool> IsAccessTokenValid(string accessToken, CancellationToken cancel)
         {
             Check.NotNullOrWhiteSpace(accessToken, nameof(accessToken));
 
-            OpenIdConnectConfiguration configuration = await _configurationManager.GetConfigurationAsync(default);
+            OpenIdConnectConfiguration configuration = await _configurationManager.GetConfigurationAsync(cancel);
             TokenCheck tokenCheck = ValidateToken(accessToken, configuration);
 
             if (tokenCheck == TokenCheck.UnknownSigningKey)
             {
                 _configurationManager.RequestRefresh();
                 configuration = await OpenIdConnectConfigurationRetriever.GetAsync(
-                    _configurationManager.MetadataAddress, _documentRetriever, default);
+                    _configurationManager.MetadataAddress, _documentRetriever, cancel);
                 tokenCheck = ValidateToken(accessToken, configuration);
             }
 
