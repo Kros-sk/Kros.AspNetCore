@@ -6,7 +6,6 @@ using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Microsoft.IdentityModel.Tokens;
 using System;
 using System.IdentityModel.Tokens.Jwt;
-using System.Security.Claims;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -19,6 +18,8 @@ namespace Kros.AspNetCore.Authorization
     {
         private readonly RequestDelegate _next;
         private readonly ClientCredentialsAuthorizationOptions _authorizationOptions;
+        private readonly ConfigurationManager<OpenIdConnectConfiguration> _configurationManager;
+        private readonly IDocumentRetriever _documentRetriever;
 
         /// <summary>
         /// Ctor.
@@ -26,11 +27,27 @@ namespace Kros.AspNetCore.Authorization
         /// <param name="next">Next middleware.</param>
         /// <param name="options">Client credentials authorization options.</param>
         public ClientCredentialsAuthorizationMiddleware(RequestDelegate next, ClientCredentialsAuthorizationOptions options)
+            : this(next, options, new HttpDocumentRetriever())
+        {
+        }
+
+        internal ClientCredentialsAuthorizationMiddleware(
+            RequestDelegate next,
+            ClientCredentialsAuthorizationOptions options,
+            IDocumentRetriever documentRetriever)
         {
             _next = Check.NotNull(next, nameof(next));
             _authorizationOptions = Check.NotNull(options, nameof(options));
             Check.NotNullOrWhiteSpace(options.AuthorityUrl, nameof(options.AuthorityUrl));
             Check.NotNullOrWhiteSpace(options.Scope, nameof(options.Scope));
+            _documentRetriever = Check.NotNull(documentRetriever, nameof(documentRetriever));
+            _configurationManager = new(
+                options.AuthorityUrl + "/.well-known/openid-configuration",
+                new OpenIdConnectConfigurationRetriever(),
+                _documentRetriever)
+            {
+                RefreshInterval = ConfigurationManager<OpenIdConnectConfiguration>.MinimumRefreshInterval
+            };
         }
 
         /// <summary>
@@ -47,7 +64,7 @@ namespace Kros.AspNetCore.Authorization
         {
             if (JwtAuthorizationHelper.TryGetTokenValue(httpContext.Request.Headers, out string value, true))
             {
-                if (await IsAccessTokenValid(value))
+                if (await IsAccessTokenValid(value, httpContext.RequestAborted))
                 {
                     return;
                 }
@@ -55,26 +72,26 @@ namespace Kros.AspNetCore.Authorization
             throw new UnauthorizedAccessException(Properties.Resources.AuthorizationServiceForbiddenRequest);
         }
 
-        private async Task<bool> IsAccessTokenValid(string accessToken)
+        private async Task<bool> IsAccessTokenValid(string accessToken, CancellationToken cancel)
         {
             Check.NotNullOrWhiteSpace(accessToken, nameof(accessToken));
 
-            ConfigurationManager<OpenIdConnectConfiguration> configurationManager = new(
-                _authorizationOptions.AuthorityUrl + "/.well-known/openid-configuration",
-                new OpenIdConnectConfigurationRetriever(),
-                new HttpDocumentRetriever());
+            OpenIdConnectConfiguration configuration = await _configurationManager.GetConfigurationAsync(cancel);
+            TokenCheck tokenCheck = ValidateToken(accessToken, configuration);
 
-            JwtSecurityToken validatedToken = await ValidateToken(accessToken, configurationManager);
+            if (tokenCheck == TokenCheck.UnknownSigningKey)
+            {
+                _configurationManager.RequestRefresh();
+                configuration = await OpenIdConnectConfigurationRetriever.GetAsync(
+                    _configurationManager.MetadataAddress, _documentRetriever, cancel);
+                tokenCheck = ValidateToken(accessToken, configuration);
+            }
 
-            return validatedToken != null;
+            return tokenCheck == TokenCheck.Valid;
         }
 
-        private async Task<JwtSecurityToken> ValidateToken(
-            string token,
-            IConfigurationManager<OpenIdConnectConfiguration> configurationManager,
-            CancellationToken ct = default)
+        private TokenCheck ValidateToken(string token, OpenIdConnectConfiguration discoveryDocument)
         {
-            OpenIdConnectConfiguration discoveryDocument = await configurationManager.GetConfigurationAsync(ct);
             TokenValidationParameters validationParameters = new()
             {
                 RequireExpirationTime = true,
@@ -90,15 +107,25 @@ namespace Kros.AspNetCore.Authorization
 
             try
             {
-                ClaimsPrincipal principal = new JwtSecurityTokenHandler()
-                    .ValidateToken(token, validationParameters, out SecurityToken rawValidatedToken);
+                new JwtSecurityTokenHandler().ValidateToken(token, validationParameters, out _);
 
-                return (JwtSecurityToken)rawValidatedToken;
+                return TokenCheck.Valid;
+            }
+            catch (SecurityTokenSignatureKeyNotFoundException)
+            {
+                return TokenCheck.UnknownSigningKey;
             }
             catch (SecurityTokenValidationException)
             {
-                return null;
+                return TokenCheck.Invalid;
             }
+        }
+
+        private enum TokenCheck
+        {
+            Valid,
+            Invalid,
+            UnknownSigningKey
         }
     }
 }
