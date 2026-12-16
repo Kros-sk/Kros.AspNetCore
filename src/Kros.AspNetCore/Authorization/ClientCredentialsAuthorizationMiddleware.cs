@@ -6,7 +6,6 @@ using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Microsoft.IdentityModel.Tokens;
 using System;
 using System.IdentityModel.Tokens.Jwt;
-using System.Security.Claims;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -78,28 +77,20 @@ namespace Kros.AspNetCore.Authorization
             Check.NotNullOrWhiteSpace(accessToken, nameof(accessToken));
 
             OpenIdConnectConfiguration configuration = await _configurationManager.GetConfigurationAsync(default);
-            try
-            {
-                return ValidateToken(accessToken, configuration) != null;
-            }
-            catch (SecurityTokenSignatureKeyNotFoundException)
+            TokenCheck tokenCheck = ValidateToken(accessToken, configuration);
+
+            if (tokenCheck == TokenCheck.UnknownSigningKey)
             {
                 _configurationManager.RequestRefresh();
                 configuration = await OpenIdConnectConfigurationRetriever.GetAsync(
                     _configurationManager.MetadataAddress, _documentRetriever, default);
+                tokenCheck = ValidateToken(accessToken, configuration);
             }
 
-            try
-            {
-                return ValidateToken(accessToken, configuration) != null;
-            }
-            catch (SecurityTokenSignatureKeyNotFoundException)
-            {
-                return false;
-            }
+            return tokenCheck == TokenCheck.Valid;
         }
 
-        private JwtSecurityToken ValidateToken(string token, OpenIdConnectConfiguration discoveryDocument)
+        private TokenCheck ValidateToken(string token, OpenIdConnectConfiguration discoveryDocument)
         {
             TokenValidationParameters validationParameters = new()
             {
@@ -116,15 +107,25 @@ namespace Kros.AspNetCore.Authorization
 
             try
             {
-                ClaimsPrincipal principal = new JwtSecurityTokenHandler()
-                    .ValidateToken(token, validationParameters, out SecurityToken rawValidatedToken);
+                new JwtSecurityTokenHandler().ValidateToken(token, validationParameters, out _);
 
-                return (JwtSecurityToken)rawValidatedToken;
+                return TokenCheck.Valid;
             }
-            catch (SecurityTokenValidationException ex) when (ex is not SecurityTokenSignatureKeyNotFoundException)
+            catch (SecurityTokenSignatureKeyNotFoundException)
             {
-                return null;
+                return TokenCheck.UnknownSigningKey;
             }
+            catch (SecurityTokenValidationException)
+            {
+                return TokenCheck.Invalid;
+            }
+        }
+
+        private enum TokenCheck
+        {
+            Valid,
+            Invalid,
+            UnknownSigningKey
         }
     }
 }
